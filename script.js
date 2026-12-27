@@ -8,11 +8,10 @@
 
   const TOTAL_FRAMES = 800;
   const FRAME_DIRECTORY = '/IOT_club frames';
-  const LERP_FACTOR = 0.15; // Smooth Apple-grade scroll inertia
+  const SMOOTHING_MS = 103; // Smooth Apple-grade scroll inertia (0.15 per frame at 60Hz)
   const TIMELINE_MAX_FRAME = 755; // Active timeline maximum frame to eliminate dead zones
 
   // Keyframe Milestones
-  const SCREEN_ONE_MAX_FRAME = 45;
   const SCREEN_TWO_FADE_IN_START = 120;
   const SCREEN_TWO_PEAK_START = 180;
   const SCREEN_TWO_PEAK_END = 265;
@@ -28,7 +27,7 @@
 
   // DOM Elements
   const canvas = document.getElementById('canvas-renderer');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   const progressBar = document.getElementById('scroll-progress-line');
   const screenOneOverlay = document.getElementById('screen-one-overlay');
   const screenTwoOverlay = document.getElementById('screen-two-overlay');
@@ -42,13 +41,8 @@
   const navLinkContact = document.getElementById('nav-link-contact');
 
   // Animation State
-  const framesCache = new Array(TOTAL_FRAMES);
-  const requestedSet = new Set();
-  let lastGoodImage = null;
   let targetFrame = 0;
   let currentFrame = 0;
-  let lastDrawnIndex = -1;
-  let dpr = 1;
 
   // Frame URL Resolver with Cache-Buster
   const FRAME_VERSION = 'v=20261015_07';
@@ -56,6 +50,59 @@
     const frameNumber = index + 1;
     const pad = String(frameNumber).padStart(5, '0');
     return `${FRAME_DIRECTORY}/${pad}.jpg?${FRAME_VERSION}`;
+  }
+
+  // --- Frame Pipeline ---
+  // Drawing a JPEG that is not decoded yet blocks the main thread for the whole
+  // decode, which is what makes scroll-scrubbing stutter. So frames are:
+  //   1. downloaded as compressed blobs, coarse-to-fine (every 16th, 8th, 4th...),
+  //      so there is always a nearby frame to show while the rest arrives;
+  //   2. decoded off the main thread, slightly ahead of the scroll position;
+  //   3. kept decoded only in a small window (a decoded 1080p frame is ~8 MB).
+  const LAST_FRAME = Math.min(TOTAL_FRAMES - 1, TIMELINE_MAX_FRAME);
+  const FRAME_WIDTH = 1920;
+  const FRAME_HEIGHT = 1080;
+
+  // Phones / data-saver / low-memory devices use every 2nd frame (half the download)
+  const connection = navigator.connection || {};
+  const IS_LITE = window.matchMedia('(pointer: coarse)').matches ||
+    connection.saveData === true ||
+    /2g|3g/.test(connection.effectiveType || '') ||
+    (navigator.deviceMemory || 8) <= 4;
+  const MIN_STRIDE = IS_LITE ? 2 : 1;
+  const MAX_STRIDE = 16;
+
+  const MAX_DOWNLOADS = IS_LITE ? 8 : 16;
+  const MAX_DECODES = IS_LITE ? 3 : 4;
+  const DECODE_AHEAD = IS_LITE ? 10 : 18;
+  const DECODE_BEHIND = IS_LITE ? 3 : 5;
+  const MAX_DECODED = DECODE_AHEAD + DECODE_BEHIND + 4;
+
+  const frameBlobs = new Array(LAST_FRAME + 1);   // compressed frames
+  const frameRequested = new Uint8Array(LAST_FRAME + 1);
+  const frameFailures = new Uint8Array(LAST_FRAME + 1);
+  const decodedFrames = new Map();                // index -> ImageBitmap
+  const decodingFrames = new Set();
+  let activeDownloads = 0;
+  let decodeEpoch = 0;                            // bumped when the crop changes
+  let averageDecodeMs = 12;
+  let scrollDirection = 1;
+  let drawnFrame = -1;
+
+  // Horizontal crop of the source frame. Portrait screens only ever see a narrow
+  // centre strip, so decoding just that strip saves most of the memory.
+  let cropX = 0;
+  let cropWidth = FRAME_WIDTH;
+
+  // Progress of the coarse pass (0..1); drives the intro preloader
+  function coarseProgress() {
+    let loaded = 0;
+    let total = 0;
+    for (let i = 0; i <= LAST_FRAME; i += MAX_STRIDE) {
+      total++;
+      if (frameBlobs[i] || frameFailures[i] >= 3) loaded++;
+    }
+    return loaded / total;
   }
 
   // --- 0. Attractive IoT Intro Preloader Controller ---
@@ -94,13 +141,21 @@
       }
     }
 
-    window.notifyPreloaderProgress = function (percent) {
-      if (percent > targetPercent) {
-        targetPercent = Math.min(100, percent);
-      }
-    };
+    document.body.classList.add('is-prewarming');
+
+    function finish() {
+      document.body.classList.remove('is-prewarming');
+      preloader.classList.add('is-loaded');
+      setTimeout(() => {
+        preloader.style.display = 'none';
+      }, 650);
+    }
 
     const interval = setInterval(() => {
+      // Real progress of the coarse frame pass
+      const coarse = coarseProgress();
+      targetPercent = Math.max(targetPercent, 18 + coarse * 77);
+
       // Smooth interpolation towards target
       if (currentPercent < targetPercent) {
         currentPercent += (targetPercent - currentPercent) * 0.16 + 0.6;
@@ -110,375 +165,349 @@
       updatePreloaderUI(currentPercent);
 
       const elapsed = Date.now() - startTime;
-      const firstFrameReady = framesCache[0] && framesCache[0].complete && framesCache[0].naturalWidth > 0;
+      const isReady = drawnFrame >= 0 && coarse >= 1;
 
-      if (firstFrameReady && elapsed >= MIN_DISPLAY_TIME && !isComplete) {
+      if (isReady && elapsed >= MIN_DISPLAY_TIME && !isComplete) {
         targetPercent = 100;
         if (currentPercent >= 99) {
           isComplete = true;
           clearInterval(interval);
           updatePreloaderUI(100);
 
-          setTimeout(() => {
-            preloader.classList.add('is-loaded');
-            setTimeout(() => {
-              preloader.style.display = 'none';
-            }, 650);
-          }, 180);
+          setTimeout(finish, 180);
         }
       } else if (elapsed > 3200 && !isComplete) {
         // Fallback safety timeout
         isComplete = true;
         clearInterval(interval);
         updatePreloaderUI(100);
-        preloader.classList.add('is-loaded');
-        setTimeout(() => {
-          preloader.style.display = 'none';
-        }, 650);
+        finish();
       }
     }, 25);
   }
 
-  // --- 1. Canvas Resizer (Retina High-DPI) ---
-  function resizeCanvas() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = window.innerWidth;
-    const height = window.innerHeight;
+  // --- 1. Canvas Sizing ---
+  // The canvas holds the frame at its native size and CSS (object-fit: cover)
+  // scales it on the GPU, so nothing is resampled or reallocated per frame.
+  function updateCrop() {
+    const viewportRatio = window.innerWidth / window.innerHeight;
+    // 25% spare width so a collapsing mobile URL bar never exposes the crop edge
+    const width = Math.min(FRAME_WIDTH, Math.ceil(FRAME_HEIGHT * viewportRatio * 1.25 / 2) * 2);
+    // Ignore small changes (URL bar), re-crop on rotation / real resizes
+    const stillCovers = cropWidth >= FRAME_HEIGHT * viewportRatio || cropWidth === FRAME_WIDTH;
+    if (stillCovers && cropWidth <= width * 1.5) return;
 
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-    }
-
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    render(true);
+    cropWidth = width;
+    cropX = Math.round((FRAME_WIDTH - width) / 2);
+    decodeEpoch++;
+    decodedFrames.forEach(bitmap => bitmap.close());
+    decodedFrames.clear();
+    decodingFrames.clear();
+    drawnFrame = -1; // the old picture stays on the canvas until the new crop is ready
   }
 
-  // --- 2. object-fit: cover Drawing Routine ---
-  function drawCover(img) {
-    if (!img || !img.complete || img.naturalWidth === 0) return;
+  function handleResize() {
+    measureScroll();
+    updateCrop();
+    updateScroll();
+    decodeAround();
+  }
 
-    const cw = canvas.clientWidth || window.innerWidth;
-    const ch = canvas.clientHeight || window.innerHeight;
-    const iw = img.naturalWidth;
-    const ih = img.naturalHeight;
+  // --- 2. Download Scheduler ---
+  // [stride, radius around the current frame]
+  const DOWNLOAD_PASSES = [
+    [16, Infinity], [4, 48], [8, Infinity], [1, 40], [4, Infinity], [2, Infinity], [1, Infinity]
+  ];
 
-    const canvasRatio = cw / ch;
-    const imgRatio = iw / ih;
+  function nextFrameToDownload() {
+    const center = Math.round(currentFrame);
+    for (const [passStride, radius] of DOWNLOAD_PASSES) {
+      const stride = Math.max(passStride, MIN_STRIDE);
+      const base = Math.round(center / stride) * stride;
+      const reach = Math.min(radius, LAST_FRAME + stride);
+      for (let d = 0; d <= reach; d += stride) {
+        const ahead = base + d * scrollDirection;
+        if (ahead >= 0 && ahead <= LAST_FRAME && !frameRequested[ahead]) return ahead;
+        const behind = base - d * scrollDirection;
+        if (behind >= 0 && behind <= LAST_FRAME && !frameRequested[behind]) return behind;
+      }
+    }
+    return -1;
+  }
 
-    let rw, rh, ox, oy;
+  function downloadFrames() {
+    while (activeDownloads < MAX_DOWNLOADS) {
+      const index = nextFrameToDownload();
+      if (index < 0) return;
+      downloadFrame(index);
+    }
+  }
 
-    if (canvasRatio > imgRatio) {
-      rw = cw;
-      rh = cw / imgRatio;
-      ox = 0;
-      oy = (ch - rh) / 2;
+  async function downloadFrame(index) {
+    frameRequested[index] = 1;
+    activeDownloads++;
+    try {
+      const response = await fetch(getFrameUrl(index));
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      frameBlobs[index] = await response.blob();
+      if (Math.abs(index - currentFrame) < 200) decodeAround();
+    } catch (err) {
+      frameFailures[index]++;
+      if (frameFailures[index] < 3) {
+        setTimeout(() => {
+          frameRequested[index] = 0;
+          downloadFrames();
+        }, 1000 * frameFailures[index]);
+      }
+    }
+    activeDownloads--;
+    downloadFrames();
+  }
+
+  // --- 3. Decode Scheduler ---
+  // While moving fast most frames are skipped anyway, so only decode every 2nd,
+  // 4th... one, based on how fast we will pass that point and how fast this
+  // device decodes. Slows down to every single frame as the motion settles.
+  function strideAt(index) {
+    const framesPerSecond = Math.abs(targetFrame - index) / SMOOTHING_MS * 1000;
+    const decodesPerSecond = Math.min(120, 0.7 * MAX_DECODES * 1000 / averageDecodeMs);
+    let stride = MIN_STRIDE;
+    while (stride < MAX_STRIDE && framesPerSecond / stride > decodesPerSecond) stride *= 2;
+    return stride;
+  }
+
+  function collectFrames(from, direction, count, wanted) {
+    for (let i = from; count > 0 && i >= 0 && i <= LAST_FRAME; i += direction) {
+      if (frameBlobs[i] && i % strideAt(i) === 0) {
+        wanted.push(i);
+        count--;
+      }
+    }
+  }
+
+  function decodeAround() {
+    const center = Math.round(currentFrame);
+    const wanted = [];
+    collectFrames(center, scrollDirection, DECODE_AHEAD, wanted);
+    collectFrames(center - scrollDirection, -scrollDirection, DECODE_BEHIND, wanted);
+
+    for (const index of wanted) {
+      if (decodingFrames.size >= MAX_DECODES) break;
+      if (!decodedFrames.has(index) && !decodingFrames.has(index)) decodeFrame(index);
+    }
+
+    if (decodedFrames.size > MAX_DECODED) {
+      const keep = new Set(wanted);
+      const removable = [...decodedFrames.keys()]
+        .filter(index => !keep.has(index))
+        .sort((a, b) => Math.abs(b - center) - Math.abs(a - center));
+      for (const index of removable) {
+        if (decodedFrames.size <= MAX_DECODED) break;
+        decodedFrames.get(index).close();
+        decodedFrames.delete(index);
+      }
+    }
+  }
+
+  async function decodeFrame(index) {
+    const epoch = decodeEpoch;
+    const startTime = performance.now();
+    decodingFrames.add(index);
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(frameBlobs[index], cropX, 0, cropWidth, FRAME_HEIGHT);
+    } catch (err) {
+      frameBlobs[index] = undefined; // corrupt frame: skip it, neighbours cover for it
+    }
+    if (epoch !== decodeEpoch) {
+      if (bitmap) bitmap.close();
+      return;
+    }
+    decodingFrames.delete(index);
+    if (bitmap) {
+      averageDecodeMs += (performance.now() - startTime - averageDecodeMs) * 0.1;
+      decodedFrames.set(index, bitmap);
+      if (!isLooping) render();
+    }
+    decodeAround();
+  }
+
+  // --- 4. Render ---
+  // Shows the newest decoded frame between what is on screen and where we should
+  // be. It may lag a moment on a slow device, but never blocks, overshoots or
+  // jumps backwards.
+  function render() {
+    const ideal = Math.max(0, Math.min(LAST_FRAME, Math.round(currentFrame)));
+    if (ideal === drawnFrame) return;
+
+    let index = -1;
+    if (drawnFrame < 0) {
+      decodedFrames.forEach((bitmap, i) => {
+        if (index < 0 || Math.abs(i - ideal) < Math.abs(index - ideal)) index = i;
+      });
     } else {
-      rh = ch;
-      rw = ch * imgRatio;
-      ox = (cw - rw) / 2;
-      oy = 0;
-    }
-
-    ctx.drawImage(img, ox, oy, rw, rh);
-  }
-
-  // --- 3. Request Frame (Priority & Background) ---
-  function requestFrame(index, priority = false) {
-    if (index < 0 || index >= TOTAL_FRAMES) return;
-    if (framesCache[index] || requestedSet.has(index)) return;
-
-    requestedSet.add(index);
-    const img = new Image();
-    img.src = getFrameUrl(index);
-
-    img.onload = () => {
-      framesCache[index] = img;
-      requestedSet.delete(index);
-
-      if (window.notifyPreloaderProgress && index <= 5) {
-        const loadedCount = [0, 1, 2, 3, 4].filter(i => framesCache[i] && framesCache[i].complete).length;
-        window.notifyPreloaderProgress(25 + loadedCount * 15);
+      const step = ideal > drawnFrame ? -1 : 1;
+      for (let i = ideal; i !== drawnFrame; i += step) {
+        if (decodedFrames.has(i)) { index = i; break; }
       }
+    }
+    if (index < 0) return;
 
-      // If near current scroll position, immediately redraw
-      if (Math.abs(Math.round(currentFrame) - index) <= 1) {
-        render(true);
-      }
-    };
-
-    img.onerror = () => {
-      requestedSet.delete(index);
-    };
+    const bitmap = decodedFrames.get(index);
+    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    drawnFrame = index;
   }
 
-  // Prioritize frames immediately around current viewport
-  function prioritizeAround(center) {
-    const rounded = Math.round(center);
-    for (let i = 0; i <= 30; i++) {
-      requestFrame(rounded + i, true);
-      requestFrame(rounded - i, true);
-    }
+  // --- 5. Scroll Listener ---
+  let maxScroll = 0;
+
+  function measureScroll() {
+    maxScroll = document.documentElement.scrollHeight - window.innerHeight;
   }
 
-  // --- 4. Bidirectional Nearest Loaded Frame Finder ---
-  function getClosestLoadedImage(targetIdx) {
-    const clamped = Math.max(0, Math.min(TOTAL_FRAMES - 1, Math.round(targetIdx)));
-
-    if (framesCache[clamped] && framesCache[clamped].complete && framesCache[clamped].naturalWidth > 0) {
-      return framesCache[clamped];
-    }
-
-    let dist = 1;
-    while (clamped - dist >= 0 || clamped + dist < TOTAL_FRAMES) {
-      const prev = clamped - dist;
-      if (prev >= 0 && framesCache[prev] && framesCache[prev].complete && framesCache[prev].naturalWidth > 0) {
-        return framesCache[prev];
-      }
-      const next = clamped + dist;
-      if (next < TOTAL_FRAMES && framesCache[next] && framesCache[next].complete && framesCache[next].naturalWidth > 0) {
-        return framesCache[next];
-      }
-      dist++;
-    }
-
-    return null;
-  }
-
-  // --- 5. Render Routine with lastGoodImage Protection ---
-  function render(force = false) {
-    const rounded = Math.round(currentFrame);
-    if (!force && rounded === lastDrawnIndex) return;
-
-    let img = getClosestLoadedImage(rounded);
-    if (!img) {
-      img = lastGoodImage;
-    }
-
-    if (img && img.complete && img.naturalWidth > 0) {
-      drawCover(img);
-      lastGoodImage = img;
-      lastDrawnIndex = rounded;
-    }
-  }
-
-  // --- 6. Scroll Listener ---
   function updateScroll() {
-    const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
     if (maxScroll <= 0) return;
 
     const scrollTop = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
     const progress = Math.max(0, Math.min(1, scrollTop / maxScroll));
 
     targetFrame = progress * TIMELINE_MAX_FRAME;
-
-    prioritizeAround(targetFrame);
+    startLoop();
 
     if (progressBar) {
-      progressBar.style.width = `${(progress * 100).toFixed(1)}%`;
+      progressBar.style.transform = `scaleX(${progress.toFixed(4)})`;
     }
   }
 
-  // --- 7. RAF Physics Loop & Multi-Screen UI Choreography ---
-  function loop() {
-    const delta = targetFrame - currentFrame;
-    if (Math.abs(delta) > 0.005) {
-      currentFrame += delta * LERP_FACTOR;
-      render();
+  // --- 6. RAF Physics Loop (runs only while something is moving) ---
+  let isLooping = false;
+  let lastTick = 0;
 
-      updateOverlays(currentFrame);
-    }
-
+  function startLoop() {
+    if (isLooping) return;
+    isLooping = true;
+    lastTick = 0;
     requestAnimationFrame(loop);
   }
 
-  function updateOverlays(frame) {
-    // 1. Screen One Overlay (Frames 0 -> 40)
-    if (screenOneOverlay) {
-      if (frame <= SCREEN_ONE_MAX_FRAME) {
-        const fadeRatio = Math.max(0, Math.min(1, frame / 20));
-        const opacity = (1 - fadeRatio).toFixed(3);
-        const translateY = (fadeRatio * -40).toFixed(1);
+  function loop(now) {
+    // Time-based easing: same feel on 60Hz, 120Hz and 144Hz screens
+    const elapsed = lastTick ? Math.min(now - lastTick, 100) : 1000 / 60;
+    lastTick = now;
 
-        screenOneOverlay.style.opacity = opacity;
-        screenOneOverlay.style.transform = `translateY(${translateY}px)`;
-        const isOneActive = fadeRatio < 0.85;
-        screenOneOverlay.style.pointerEvents = isOneActive ? 'auto' : 'none';
-        screenOneOverlay.style.visibility = isOneActive ? 'visible' : 'hidden';
-        screenOneOverlay.classList.toggle('active', isOneActive);
-      } else {
-        screenOneOverlay.style.opacity = '0';
-        screenOneOverlay.style.pointerEvents = 'none';
-        screenOneOverlay.style.visibility = 'hidden';
-        screenOneOverlay.classList.remove('active');
-      }
+    const delta = targetFrame - currentFrame;
+    if (Math.abs(delta) > 0.05) {
+      scrollDirection = delta > 0 ? 1 : -1;
+      currentFrame += delta * (1 - Math.exp(-elapsed / SMOOTHING_MS));
+    } else {
+      currentFrame = targetFrame;
+      isLooping = false;
     }
+
+    render();
+    updateOverlays(currentFrame);
+    decodeAround();
+
+    if (isLooping) requestAnimationFrame(loop);
+  }
+
+  // --- 7. Multi-Screen UI Choreography ---
+  // Styles are only written when they actually change.
+  const overlayStates = new Map();
+
+  function setOverlay(overlay, opacity, translateY, activeAbove) {
+    if (!overlay) return;
+    const shown = opacity > 0;
+    const state = shown ? `${opacity.toFixed(3)}|${translateY.toFixed(1)}` : 'hidden';
+    if (overlayStates.get(overlay) === state) return;
+    overlayStates.set(overlay, state);
+
+    overlay.style.opacity = opacity.toFixed(3);
+    overlay.style.transform = `translateY(${translateY.toFixed(1)}px)`;
+    overlay.style.visibility = shown ? 'visible' : 'hidden';
+    const isActive = opacity > activeAbove;
+    overlay.style.pointerEvents = isActive ? 'auto' : 'none';
+    overlay.classList.toggle('active', isActive);
+  }
+
+  // Fade in (rising from below), hold, fade out (drifting up)
+  function setTimedOverlay(overlay, frame, fadeInStart, peakStart, peakEnd, fadeOutEnd, activeAbove) {
+    let opacity = 1;
+    let translateY = 0;
+    if (frame < peakStart) {
+      opacity = Math.max(0, (frame - fadeInStart) / (peakStart - fadeInStart));
+      translateY = (1 - opacity) * 30;
+    } else if (frame > peakEnd) {
+      opacity = Math.max(0, 1 - (frame - peakEnd) / (fadeOutEnd - peakEnd));
+      translateY = (1 - opacity) * -30;
+    }
+    setOverlay(overlay, opacity, translateY, activeAbove);
+  }
+
+  let activeNavLink = navLinkHome;
+  function setActiveNavLink(link) {
+    if (!link || link === activeNavLink) return;
+    if (activeNavLink) activeNavLink.classList.remove('active');
+    link.classList.add('active');
+    activeNavLink = link;
+  }
+
+  function updateOverlays(frame) {
+    // 1. Screen One Overlay (Frames 0 -> 20)
+    const heroFade = Math.max(0, Math.min(1, frame / 20));
+    setOverlay(screenOneOverlay, 1 - heroFade, heroFade * -40, 0.15);
 
     // 2. Screen Two Overlay (Frames 120 -> 330, peak at 180-265)
-    if (screenTwoOverlay) {
-      let opacity = 0;
-      let translateY = 20;
-
-      if (frame >= SCREEN_TWO_FADE_IN_START && frame <= SCREEN_TWO_FADE_OUT_END) {
-        if (frame < SCREEN_TWO_PEAK_START) {
-          // Fading in
-          const t = (frame - SCREEN_TWO_FADE_IN_START) / (SCREEN_TWO_PEAK_START - SCREEN_TWO_FADE_IN_START);
-          opacity = Math.max(0, Math.min(1, t));
-          translateY = (1 - opacity) * 30;
-        } else if (frame <= SCREEN_TWO_PEAK_END) {
-          // Fully active
-          opacity = 1;
-          translateY = 0;
-        } else {
-          // Fading out
-          const t = (frame - SCREEN_TWO_PEAK_END) / (SCREEN_TWO_FADE_OUT_END - SCREEN_TWO_PEAK_END);
-          opacity = Math.max(0, Math.min(1, 1 - t));
-          translateY = -((1 - opacity) * 30);
-        }
-
-        screenTwoOverlay.style.opacity = opacity.toFixed(3);
-        screenTwoOverlay.style.transform = `translateY(${translateY.toFixed(1)}px)`;
-        const isTwoActive = opacity > 0.2;
-        screenTwoOverlay.style.pointerEvents = isTwoActive ? 'auto' : 'none';
-        screenTwoOverlay.style.visibility = isTwoActive ? 'visible' : 'hidden';
-        screenTwoOverlay.classList.toggle('active', isTwoActive);
-      } else {
-        screenTwoOverlay.style.opacity = '0';
-        screenTwoOverlay.style.pointerEvents = 'none';
-        screenTwoOverlay.style.visibility = 'hidden';
-        screenTwoOverlay.classList.remove('active');
-      }
-    }
+    setTimedOverlay(screenTwoOverlay, frame, SCREEN_TWO_FADE_IN_START, SCREEN_TWO_PEAK_START,
+      SCREEN_TWO_PEAK_END, SCREEN_TWO_FADE_OUT_END, 0.2);
 
     // 3. Screen Three Overlay (Frames 370 -> 560, peak at 430-490)
-    if (screenThreeOverlay) {
-      let opacity = 0;
-      let translateY = 20;
+    setTimedOverlay(screenThreeOverlay, frame, SCREEN_THREE_FADE_IN_START, SCREEN_THREE_PEAK_START,
+      SCREEN_THREE_PEAK_END, SCREEN_THREE_FADE_OUT_END, 0.2);
 
-      if (frame >= SCREEN_THREE_FADE_IN_START && frame <= SCREEN_THREE_FADE_OUT_END) {
-        if (frame < SCREEN_THREE_PEAK_START) {
-          const t = (frame - SCREEN_THREE_FADE_IN_START) / (SCREEN_THREE_PEAK_START - SCREEN_THREE_FADE_IN_START);
-          opacity = Math.max(0, Math.min(1, t));
-          translateY = (1 - opacity) * 30;
-        } else if (frame <= SCREEN_THREE_PEAK_END) {
-          opacity = 1;
-          translateY = 0;
-        } else {
-          const t = (frame - SCREEN_THREE_PEAK_END) / (SCREEN_THREE_FADE_OUT_END - SCREEN_THREE_PEAK_END);
-          opacity = Math.max(0, Math.min(1, 1 - t));
-          translateY = -((1 - opacity) * 30);
-        }
+    // 4. Screen Four Overlay (Frames 680 -> end, peak from 745)
+    setTimedOverlay(screenFourOverlay, frame, SCREEN_FOUR_FADE_IN_START, SCREEN_FOUR_PEAK_START,
+      Infinity, Infinity, 0.25);
 
-        screenThreeOverlay.style.opacity = opacity.toFixed(3);
-        screenThreeOverlay.style.transform = `translateY(${translateY.toFixed(1)}px)`;
-        const isThreeActive = opacity > 0.2;
-        screenThreeOverlay.style.pointerEvents = isThreeActive ? 'auto' : 'none';
-        screenThreeOverlay.style.visibility = isThreeActive ? 'visible' : 'hidden';
-        screenThreeOverlay.classList.toggle('active', isThreeActive);
-      } else {
-        screenThreeOverlay.style.opacity = '0';
-        screenThreeOverlay.style.pointerEvents = 'none';
-        screenThreeOverlay.style.visibility = 'hidden';
-        screenThreeOverlay.classList.remove('active');
-      }
-    }
+    // 5. The 3D carousel only spins while its screen is visible
+    setCarouselRunning(frame > SCREEN_THREE_FADE_IN_START && frame < SCREEN_THREE_FADE_OUT_END);
 
-    // 4. Screen Four Overlay (Frames 580 -> 800, peak at 650-800)
-    if (screenFourOverlay) {
-      if (frame >= SCREEN_FOUR_FADE_IN_START) {
-        let opacity = 1;
-        let translateY = 0;
-        if (frame < SCREEN_FOUR_PEAK_START) {
-          const t = (frame - SCREEN_FOUR_FADE_IN_START) / (SCREEN_FOUR_PEAK_START - SCREEN_FOUR_FADE_IN_START);
-          opacity = Math.max(0, Math.min(1, t));
-          translateY = (1 - opacity) * 30;
-        } else {
-          opacity = 1;
-          translateY = 0;
-        }
-
-        screenFourOverlay.style.opacity = opacity.toFixed(3);
-        screenFourOverlay.style.transform = `translateY(${translateY.toFixed(1)}px)`;
-        const isFourActive = opacity > 0.25;
-        screenFourOverlay.style.pointerEvents = isFourActive ? 'auto' : 'none';
-        screenFourOverlay.style.visibility = isFourActive ? 'visible' : 'hidden';
-        screenFourOverlay.classList.toggle('active', isFourActive);
-      } else {
-        screenFourOverlay.style.opacity = '0';
-        screenFourOverlay.style.pointerEvents = 'none';
-        screenFourOverlay.style.visibility = 'hidden';
-        screenFourOverlay.classList.remove('active');
-      }
-    }
-
-    // 5. Navbar Active Indicator Synchronizer
-    if (navLinkHome && navLinkAbout && navLinkAchievements) {
-      if (frame < 100) {
-        navLinkHome.classList.add('active');
-        navLinkAbout.classList.remove('active');
-        navLinkAchievements.classList.remove('active');
-        if (navLinkMembers) navLinkMembers.classList.remove('active');
-        if (navLinkContact) navLinkContact.classList.remove('active');
-      } else if (frame >= 100 && frame < 360) {
-        navLinkHome.classList.remove('active');
-        navLinkAbout.classList.add('active');
-        navLinkAchievements.classList.remove('active');
-        if (navLinkMembers) navLinkMembers.classList.remove('active');
-        if (navLinkContact) navLinkContact.classList.remove('active');
-      } else if (frame >= 360 && frame < 680) {
-        navLinkHome.classList.remove('active');
-        navLinkAbout.classList.remove('active');
-        navLinkAchievements.classList.add('active');
-        if (navLinkMembers) navLinkMembers.classList.remove('active');
-        if (navLinkContact) navLinkContact.classList.remove('active');
-      } else {
-        navLinkHome.classList.remove('active');
-        navLinkAbout.classList.remove('active');
-        navLinkAchievements.classList.remove('active');
-        if (navLinkMembers) navLinkMembers.classList.add('active');
-        if (navLinkContact) navLinkContact.classList.remove('active');
-      }
-    }
+    // 6. Navbar Active Indicator Synchronizer
+    if (frame < 100) setActiveNavLink(navLinkHome);
+    else if (frame < 360) setActiveNavLink(navLinkAbout);
+    else if (frame < SCREEN_FOUR_FADE_IN_START) setActiveNavLink(navLinkAchievements);
+    else setActiveNavLink(navLinkMembers);
   }
 
   // --- 8. Smooth Cinematic Navigation Controller ---
+  let navigationId = 0; // a newer navigation, wheel or touch cancels the running one
+
   function smoothScrollToFrame(targetF, duration = 850) {
-    const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+    const id = ++navigationId;
     const destScroll = maxScroll > 0 ? (targetF / TIMELINE_MAX_FRAME) * maxScroll : 0;
-
-    targetFrame = targetF;
-    prioritizeAround(targetF);
-
     const startScroll = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
     const diff = destScroll - startScroll;
     if (Math.abs(diff) < 2) {
       window.scrollTo(0, destScroll);
-      updateScroll();
       return;
     }
 
     const startTime = performance.now();
 
     function step(currentTime) {
-      const elapsed = currentTime - startTime;
-      const progress = Math.min(1, elapsed / duration);
+      if (id !== navigationId) return;
+      const progress = Math.max(0, Math.min(1, (currentTime - startTime) / duration));
       // Smooth easeInOutCubic
       const ease = progress < 0.5
         ? 4 * progress * progress * progress
         : 1 - Math.pow(-2 * progress + 2, 3) / 2;
 
-      const currentScroll = startScroll + diff * ease;
-      window.scrollTo(0, currentScroll);
-      updateScroll();
-
-      if (progress < 1) {
-        requestAnimationFrame(step);
-      } else {
-        window.scrollTo(0, destScroll);
-        updateScroll();
-      }
+      window.scrollTo(0, startScroll + diff * ease);
+      if (progress < 1) requestAnimationFrame(step);
     }
 
     requestAnimationFrame(step);
@@ -487,8 +516,7 @@
   // Global methods accessible directly from inline onclick
   window.goToHome = function (e) {
     if (e) { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); }
-    targetFrame = 0;
-    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (err) { window.scrollTo(0, 0); }
+    smoothScrollToFrame(0);
     return false;
   };
 
@@ -515,7 +543,7 @@
 
   window.goToContact = function (e) {
     if (e) { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); }
-    const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+    navigationId++;
     window.scrollTo({ top: maxScroll, behavior: 'smooth' });
     setTimeout(() => {
       const contactEl = document.getElementById('contact');
@@ -597,7 +625,6 @@
     if (footerLinkAbout) {
       footerLinkAbout.addEventListener('click', (e) => {
         e.preventDefault();
-        const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
         window.scrollTo({ top: (215 / TIMELINE_MAX_FRAME) * maxScroll, behavior: 'smooth' });
       });
     }
@@ -606,7 +633,6 @@
     if (footerLinkAchieve) {
       footerLinkAchieve.addEventListener('click', (e) => {
         e.preventDefault();
-        const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
         window.scrollTo({ top: (455 / TIMELINE_MAX_FRAME) * maxScroll, behavior: 'smooth' });
       });
     }
@@ -615,7 +641,6 @@
     if (footerLinkMembers) {
       footerLinkMembers.addEventListener('click', (e) => {
         e.preventDefault();
-        const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
         window.scrollTo({ top: (745 / TIMELINE_MAX_FRAME) * maxScroll, behavior: 'smooth' });
         if (screenFourScrollWrapper) {
           screenFourScrollWrapper.scrollTo({ top: 0, behavior: 'smooth' });
@@ -640,7 +665,6 @@
     if (!screenFourScrollWrapper) return;
 
     screenFourScrollWrapper.addEventListener('wheel', (e) => {
-      const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
       const currentWindowScroll = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
 
       // When scrolling UP and inner wrapper is at or near top:
@@ -661,35 +685,9 @@
     }, { passive: false });
   }
 
-  // --- 9. Background Progressive Preloader ---
-  function startBackgroundLoader() {
-    // Phase 1: Load frame 0, frame 200, frame 450, and frame 750 immediately
-    requestFrame(0, true);
-    requestFrame(200, true);
-    requestFrame(450, true);
-    requestFrame(750, true);
-
-    // Phase 2: Keyframes across the sequence
-    for (let i = 0; i < TOTAL_FRAMES; i += 10) {
-      requestFrame(i);
-    }
-    requestFrame(TOTAL_FRAMES - 1);
-
-    // Phase 3: Load remaining frames in batches
-    let currentIdx = 0;
-    function loadBatch() {
-      if (currentIdx >= TOTAL_FRAMES) return;
-      for (let i = 0; i < 15 && currentIdx < TOTAL_FRAMES; i++) {
-        requestFrame(currentIdx);
-        currentIdx++;
-      }
-      setTimeout(loadBatch, 30);
-    }
-
-    setTimeout(loadBatch, 150);
-  }
-
   // --- 10. Achievements 3D Continuous Rotating Carousel ---
+  let setCarouselRunning = () => {}; // replaced once the carousel is initialised
+
   function initAchievementsCarousel() {
     const stage = document.getElementById('achieve-3d-stage');
     const cylinder = document.getElementById('achieve-cylinder');
@@ -711,7 +709,7 @@
     let isInteracting = false;  // When user is hovering
     let isSnapping = false;     // When animating towards a specific clicked target
     let snapResumeTimer = null;
-    const ROTATION_SPEED = 0.16; // Smooth continuous rotation speed (deg per frame)
+    const ROTATION_SPEED = 0.16; // Smooth continuous rotation speed (deg per 60Hz frame)
 
     // Position cards initially on the cylinder
     cards.forEach((card, idx) => {
@@ -759,17 +757,25 @@
       });
     }
 
-    function animate() {
+    let isRunning = false;
+    let lastFrameTime = 0;
+
+    function animate(now) {
+      if (!isRunning) return;
+      // 1 = one 60Hz frame, so the speed is the same on every refresh rate
+      const ticks = lastFrameTime ? Math.min((now - lastFrameTime) * 60 / 1000, 6) : 1;
+      lastFrameTime = now;
+
       if (isSnapping) {
         const delta = targetAngle - currentAngle;
         if (Math.abs(delta) > 0.05) {
-          currentAngle += delta * 0.12;
+          currentAngle += delta * (1 - Math.pow(0.88, ticks));
         } else {
           currentAngle = targetAngle;
           isSnapping = false;
         }
       } else if (!isInteracting) {
-        currentAngle += ROTATION_SPEED;
+        currentAngle += ROTATION_SPEED * ticks;
         targetAngle = currentAngle;
       }
 
@@ -777,7 +783,14 @@
       requestAnimationFrame(animate);
     }
 
-    requestAnimationFrame(animate);
+    renderCarousel();
+
+    setCarouselRunning = (shouldRun) => {
+      if (shouldRun === isRunning) return;
+      isRunning = shouldRun;
+      lastFrameTime = 0;
+      if (isRunning) requestAnimationFrame(animate);
+    };
 
     if (stage) {
       stage.addEventListener('mouseenter', () => { isInteracting = true; });
@@ -1022,19 +1035,19 @@
   // --- 12. Initialization ---
   function init() {
     initPreloader();
-    window.addEventListener('resize', resizeCanvas, { passive: true });
+    window.addEventListener('resize', handleResize, { passive: true });
     window.addEventListener('scroll', updateScroll, { passive: true });
     window.addEventListener('hashchange', handleHashNavigation, { passive: true });
+    window.addEventListener('wheel', () => { navigationId++; }, { passive: true });
+    window.addEventListener('touchstart', () => { navigationId++; }, { passive: true });
 
-    resizeCanvas();
-    startBackgroundLoader();
+    handleResize();
+    downloadFrames();
     initNavbarClicks();
     initScreenFourScrollHandling();
     initAchievementsCarousel();
     initAchievementsVideo();
-    updateScroll();
     updateOverlays(currentFrame);
-    loop();
     handleHashNavigation();
   }
 
